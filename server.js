@@ -133,6 +133,36 @@ function createTtlCache(ttlMs, maxEntries = 1000) {
 
 const msgRetryCounterCache = createTtlCache(60 * 60 * 1000, 1000);
 const userDevicesCache = createTtlCache(5 * 60 * 1000, 500);
+const placeholderResendCache = createTtlCache(15 * 60 * 1000, 1000);
+const sessionHealCooldown = new Map();
+let lastSelfLidLogAt = 0;
+
+function healSessionForJid(targetSock, rawJid, force = true, cooldownMs = 60000) {
+  if (!targetSock || targetSock !== sock || connectionStatus !== "open" || !rawJid) return;
+  if (rawJid.includes("@g.us") || rawJid.includes("@broadcast") || rawJid.includes("@newsletter")) return;
+
+  let normalized = "";
+  try {
+    normalized = jidNormalizedUser(rawJid);
+  } catch {
+    return;
+  }
+  if (!normalized || (!normalized.includes("@lid") && !normalized.includes("@s.whatsapp.net"))) return;
+
+  const now = Date.now();
+  const prev = sessionHealCooldown.get(normalized) || 0;
+  if (now - prev < cooldownMs) return;
+  sessionHealCooldown.set(normalized, now);
+
+  Promise.resolve()
+    .then(async () => {
+      await targetSock.assertSessions([normalized], force);
+      console.log(`[Baileys] Healed Signal E2EE session for ${normalized} (force=${force})`);
+    })
+    .catch((err) => {
+      console.warn(`[Baileys] Failed healing Signal session for ${normalized}:`, err?.message || err);
+    });
+}
 
 // Bidirectional LID <-> PN user maps for retry session healing
 const lidToPnUser = new Map();
@@ -202,14 +232,24 @@ async function loadMessageCacheFromSupabase() {
       .maybeSingle();
 
     if (error || !data?.whatsapp_gateway_key) return;
-    const entries = JSON.parse(data.whatsapp_gateway_key);
-    if (Array.isArray(entries)) {
-      for (const [id, b64] of entries) {
-        if (typeof id === "string" && typeof b64 === "string") {
-          messageStore.set(id, b64);
-        }
+    const parsed = JSON.parse(data.whatsapp_gateway_key);
+    const entries = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.messages) ? parsed.messages : [];
+    const lidPairs = Array.isArray(parsed?.lidPn) ? parsed.lidPn : [];
+    for (const [id, b64] of entries) {
+      if (typeof id === "string" && typeof b64 === "string") {
+        messageStore.set(id, b64);
       }
-      console.log(`[Baileys] Restored ${messageStore.size} cached message(s) for retry recovery.`);
+    }
+    for (const pair of lidPairs) {
+      if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "string") {
+        lidToPnUser.set(pair[0], pair[1]);
+        pnToLidUser.set(pair[1], pair[0]);
+      }
+    }
+    if (messageStore.size > 0 || lidPairs.length > 0) {
+      console.log(
+        `[Baileys] Restored ${messageStore.size} cached message(s) and ${lidPairs.length} LID/PN pair(s) for retry recovery.`
+      );
     }
   } catch (err) {
     console.warn("[Baileys] Could not load message cache from Supabase:", err.message);
@@ -222,9 +262,10 @@ async function flushMessageCacheToSupabase() {
   if (!supabase || suppressBackup) return;
   try {
     const entries = Array.from(messageStore.entries()).slice(-MAX_PERSISTED_MESSAGES);
+    const lidPn = Array.from(lidToPnUser.entries()).slice(-100);
     await supabase.from("app_settings").upsert({
       id: MSG_CACHE_ROW_ID,
-      whatsapp_gateway_key: JSON.stringify(entries),
+      whatsapp_gateway_key: JSON.stringify({ messages: entries, lidPn }),
       whatsapp_gateway_enabled: true,
       updated_at: new Date().toISOString(),
     });
@@ -243,9 +284,30 @@ function scheduleMsgCacheBackup() {
 // Pino stream that writes to stdout and forwards Baileys warnings/errors into /logs
 const pinoLogStream = {
   write(chunk) {
-    process.stdout.write(chunk);
     try {
       const parsed = JSON.parse(chunk);
+      if (parsed?.msg === "failed to decrypt message" && parsed?.key) {
+        const failedJid = parsed.key.participant || parsed.key.remoteJid || "";
+        const ownLid = sock?.user?.lid;
+        const isSelfLid = Boolean(parsed.key.fromMe && ownLid && failedJid && areJidsSameUser(failedJid, ownLid));
+
+        if (isSelfLid) {
+          // Break Baileys' 5-second self-LID PDO placeholder-resend infinite loop BEFORE requestPlaceholderResend runs
+          if (parsed.key.id) {
+            placeholderResendCache.set(parsed.key.id, true);
+          }
+          healSessionForJid(sock, ownLid, true, 60000);
+          const now = Date.now();
+          if (now - lastSelfLidLogAt < 60000) {
+            return;
+          }
+          lastSelfLidLogAt = now;
+        } else if (failedJid) {
+          healSessionForJid(sock, failedJid, true, 60000);
+        }
+      }
+
+      process.stdout.write(chunk);
       if (parsed && parsed.level >= 40) {
         const msgText = parsed.msg || "Baileys warning";
         const extra = {};
@@ -257,7 +319,9 @@ const pinoLogStream = {
         const suffix = Object.keys(extra).length ? ` ${JSON.stringify(extra)}` : "";
         pushRuntimeLog(parsed.level >= 50 ? "error" : "warn", `[Baileys:pino] ${msgText}${suffix}`);
       }
-    } catch {}
+    } catch {
+      process.stdout.write(chunk);
+    }
   },
 };
 
@@ -456,6 +520,7 @@ async function connectToWhatsApp() {
       syncFullHistory: false,
       msgRetryCounterCache,
       userDevicesCache,
+      placeholderResendCache,
       getMessage: async (key) => {
         const msg = getStoredMessage(key?.id);
         const requester = key?.participant || key?.remoteJid || "";
@@ -627,6 +692,15 @@ async function connectToWhatsApp() {
         connectionStatus = "open";
         if (thisSock.user?.lid && thisSock.user?.id) {
           recordLidPnPair(thisSock.user.lid, thisSock.user.id);
+        }
+        const selfJids = [
+          thisSock.user?.lid ? jidNormalizedUser(thisSock.user.lid) : null,
+          thisSock.user?.id ? jidNormalizedUser(thisSock.user.id) : null,
+        ].filter(Boolean);
+        if (selfJids.length > 0) {
+          thisSock.assertSessions(selfJids, false).catch((err) => {
+            console.warn("[Baileys] Non-fatal self session pre-assert warning:", err?.message || err);
+          });
         }
         ensureRepairMarker();
         console.log(`\n✅ [Baileys] WhatsApp connected successfully as: ${thisSock.user?.id || "Authorized User"}\n`);
@@ -963,6 +1037,7 @@ const GATEWAY_PUBLIC_URL = process.env.RENDER_EXTERNAL_URL || "https://turnly-wa
 const APP_CRON_URL = process.env.APP_CRON_URL || "https://duty-buddy-rotations-main.vercel.app/api/cron/notifications";
 
 let lastExecutedSlot = "";
+let isCronDispatching = false;
 
 // Keep Render awake 24/7 by pinging itself every 10 minutes
 setInterval(async () => {
@@ -978,6 +1053,7 @@ setInterval(async () => {
 
 // Scheduled notification trigger: Runs every minute and checks Asia/Kolkata (IST) time
 setInterval(async () => {
+  if (isCronDispatching) return;
   try {
     const now = new Date();
     const istDateString = now.toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }); // YYYY-MM-DD
@@ -995,31 +1071,41 @@ setInterval(async () => {
     // 2. Evening 6:00 PM to 11:00 PM IST (istHour >= 18 && istHour <= 23)
     const isTargetHour = istHour === 6 || (istHour >= 18 && istHour <= 23);
 
-    // Fire within the first 5 minutes of the hour (e.g. 06:00, 18:00, etc.) once per slot
-    if (isTargetHour && istMinute < 5 && lastExecutedSlot !== slotKey) {
-      lastExecutedSlot = slotKey;
-      console.log(
-        `[Scheduler] ⏰ Triggering automated Turnly notifications for slot: ${slotKey} (${istHour}:${istMinute.toString().padStart(2, "0")} IST)...`
-      );
+    // Fire as soon as possible inside the target hour (including catch-up after restart until :55)
+    // Notification deduplication in Supabase prevents duplicate sends across restarts/triggers.
+    if (isTargetHour && istMinute <= 55 && lastExecutedSlot !== slotKey) {
+      isCronDispatching = true;
+      try {
+        console.log(
+          `[Scheduler] ⏰ Triggering automated Turnly notifications for slot: ${slotKey} (${istHour}:${istMinute.toString().padStart(2, "0")} IST)...`
+        );
 
-      // If socket is reconnecting, give it up to 25s before triggering
-      if (connectionStatus !== "open") {
-        console.log(`[Scheduler] Waiting for WhatsApp socket to open before cron trigger...`);
-        for (let i = 0; i < 25; i++) {
-          if (connectionStatus === "open") break;
-          await new Promise((r) => setTimeout(r, 1000));
+        // If socket is reconnecting, give it up to 25s before triggering
+        if (connectionStatus !== "open") {
+          console.log(`[Scheduler] Waiting for WhatsApp socket to open before cron trigger...`);
+          for (let i = 0; i < 25; i++) {
+            if (connectionStatus === "open") break;
+            await new Promise((r) => setTimeout(r, 1000));
+          }
         }
-      }
 
-      const cronUrl = `${APP_CRON_URL}?hour=${istHour}`;
-      const res = await fetch(cronUrl, {
-        method: "GET",
-        headers: { "User-Agent": "Turnly-Scheduler/1.0" },
-      });
-      const data = await res.json().catch(() => ({}));
-      console.log(`[Scheduler] Notification dispatch result for slot ${slotKey}:`, JSON.stringify(data));
+        const cronUrl = `${APP_CRON_URL}?hour=${istHour}`;
+        const res = await fetch(cronUrl, {
+          method: "GET",
+          headers: { "User-Agent": "Turnly-Scheduler/1.0" },
+          signal: AbortSignal.timeout(45000),
+        });
+        const data = await res.json().catch(() => ({}));
+        console.log(`[Scheduler] Notification dispatch result for slot ${slotKey}:`, JSON.stringify(data));
+        if (res.ok && data?.success !== false) {
+          lastExecutedSlot = slotKey;
+        }
+      } finally {
+        isCronDispatching = false;
+      }
     }
   } catch (err) {
+    isCronDispatching = false;
     console.error(`[Scheduler] Error in automated cron check:`, err.message);
   }
 }, 60 * 1000);
