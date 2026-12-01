@@ -2,6 +2,7 @@ import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   Browsers,
   makeCacheableSignalKeyStore,
   proto,
@@ -259,7 +260,8 @@ async function loadMessageCacheFromSupabase() {
 async function flushMessageCacheToSupabase() {
   clearTimeout(msgCacheTimer);
   msgCacheTimer = null;
-  if (!supabase || suppressBackup) return;
+  if (!supabase || suppressBackup || !msgCacheLoaded) return;
+  if (messageStore.size === 0 && lidToPnUser.size === 0) return;
   try {
     const entries = Array.from(messageStore.entries()).slice(-MAX_PERSISTED_MESSAGES);
     const lidPn = Array.from(lidToPnUser.entries()).slice(-100);
@@ -490,9 +492,15 @@ async function connectToWhatsApp() {
 
     const logger = pino({ level: "warn" }, pinoLogStream);
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-    const { version, isLatest } = await fetchLatestBaileysVersion();
+    let versionInfo = await fetchLatestWaWebVersion({ timeout: 8000 }).catch(() => null);
+    let versionSource = "wa-web";
+    if (!versionInfo?.isLatest || !Array.isArray(versionInfo?.version)) {
+      versionInfo = await fetchLatestBaileysVersion();
+      versionSource = "baileys-fallback";
+    }
+    const { version, isLatest } = versionInfo;
 
-    console.log(`[Baileys] Using WhatsApp Web v${version.join(".")} (latest: ${isLatest})`);
+    console.log(`[Baileys] Using WhatsApp Web v${version.join(".")} (latest: ${isLatest}, source: ${versionSource})`);
 
     // Wrap state.keys so every Signal session ratchet & pre-key update is backed up to Supabase
     const trackedKeys = {
@@ -669,7 +677,7 @@ async function connectToWhatsApp() {
         if (shouldReconnect) {
           connectionStatus = "reconnecting";
           const delay =
-            statusCode === DisconnectReason.connectionReplaced
+            statusCode === DisconnectReason.connectionReplaced || statusCode === 405
               ? 5000
               : statusCode === DisconnectReason.restartRequired
               ? 1000
